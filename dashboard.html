@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Live Loss Landscape Monitor</title>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+<style>
+  :root{--bg:#0f172a;--panel:#1e293b;--card:#334155;--muted:#94a3b8;--accent:#38bdf8;--accent2:#f59e0b;--ok:#10b981;--border:#334155}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:#e2e8f0;font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+  .app{max-width:1440px;margin:0 auto;padding:18px 18px 36px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px}
+  header h1{font-size:20px;font-weight:700;letter-spacing:0.2px;margin:0;color:#f8fafc}
+  header .status{display:flex;align-items:center;gap:10px}
+  .pill{font-size:12px;font-weight:600;padding:6px 10px;border-radius:999px;background:var(--panel);border:1px solid var(--border);color:var(--muted)}
+  .dot{width:9px;height:9px;border-radius:50%;background:#64748b;display:inline-block}
+  .dot.on{background:var(--ok);box-shadow:0 0 0 6px rgba(16,185,129,.15)}
+  .main{display:grid;grid-template-columns:300px 1fr;gap:16px}
+  @media(max-width:980px){.main{grid-template-columns:1fr}}
+  .panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:14px}
+  .panel h3{margin:0 0 10px;font-size:13px;letter-spacing:.3px;text-transform:uppercase;color:var(--muted)}
+  label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
+  select,input[type=number],input[type=range]{width:100%;background:#0b1220;color:#e2e8f0;border:1px solid var(--border);border-radius:8px;padding:7px 8px;font-size:13px}
+  input[type=range]{padding:0;height:6px;accent-color:var(--accent)}
+  .row{display:flex;gap:8px;align-items:center}
+  .row > *{flex:1}
+  .check{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;color:#cbd5e1}
+  .check input{width:auto}
+  .btn{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);font-weight:700;cursor:pointer;margin-top:10px}
+  .btn-primary{background:linear-gradient(135deg,#38bdf8,#6366f1);color:#0b1220;border-color:transparent}
+  .btn:disabled{opacity:.55;cursor:not-allowed}
+  .btn-ghost{background:transparent;color:#e2e8f0}
+  .metrics{display:grid;grid-template-columns:repeat(3,1fr) 1fr;gap:10px;margin-bottom:10px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:10px 12px}
+  .card span{display:block;font-size:11px;color:var(--muted);letter-spacing:.3px;text-transform:uppercase}
+  .card b{font-size:18px;color:#f8fafc}
+  .progress{height:8px;background:#0b1220;border:1px solid var(--border);border-radius:999px;overflow:hidden;margin-bottom:10px}
+  .progress > div{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),#a78bfa);transition:width .25s ease}
+  .chart-wrap{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:8px;margin-bottom:14px;overflow:hidden}
+  .chart{width:100%;min-height:340px}
+  #chart-3d{min-height:520px}
+  #chart-2d,#chart-curves{min-height:420px}
+  .replay{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:10px 12px}
+  .replay .spacer{flex:1}
+  .small{font-size:12px;color:var(--muted)}
+  .hint{font-size:11px;color:var(--muted);margin-top:6px;line-height:1.4}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>⚡ Live Loss Landscape &amp; Weight Trajectory — FastAPI + WebSocket</h1>
+    <div class="status">
+      <span id="conn-dot" class="dot"></span>
+      <span id="status" class="pill">Idle</span>
+    </div>
+  </header>
+
+  <div class="main">
+    <aside class="panel">
+      <h3>⚙️ Experiment Settings</h3>
+
+      <label>Dataset</label>
+      <select id="dataset">
+        <option value="moons" selected>moons</option>
+        <option value="circles">circles</option>
+        <option value="spiral">spiral</option>
+      </select>
+
+      <label>Optimizer</label>
+      <select id="optimizer">
+        <option value="Adam" selected>Adam</option>
+        <option value="SGD">SGD</option>
+      </select>
+
+      <div class="row">
+        <div>
+          <label>Learning Rate</label>
+          <input id="lr" type="number" min="0.001" max="0.05" step="0.001" value="0.015" />
+        </div>
+        <div>
+          <label>Epochs</label>
+          <input id="epochs" type="number" min="10" max="200" step="5" value="40" />
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>Layers</label>
+          <input id="layers" type="number" min="2" max="8" step="1" value="4" />
+        </div>
+        <div>
+          <label>Grid Resolution</label>
+          <input id="gridres" type="number" min="15" max="30" step="1" value="20" />
+        </div>
+      </div>
+
+      <label>Surface Re-projection Interval (epochs) — <span id="interval-val">4</span></label>
+      <input id="interval" type="range" min="1" max="10" step="1" value="4" oninput="document.getElementById('interval-val').textContent=this.value" />
+
+      <label class="check"><input id="use-skip" type="checkbox" checked /> Use Skip Connections (ResNet)</label>
+
+      <button id="start-btn" class="btn btn-primary">🚀 Start Live Training</button>
+      <button id="stop-btn" class="btn btn-ghost" disabled>⏹ Stop</button>
+      <div class="hint">Charts update <em>in-place</em> via <code>Plotly.react</code> → no teardown, camera preserved. Training runs in a background thread; WebSocket streams snapshots to every client.</div>
+    </aside>
+
+    <section>
+      <div class="metrics">
+        <div class="card"><span>Epoch</span><b id="m-epoch">–</b></div>
+        <div class="card"><span>Test Loss</span><b id="m-loss">–</b></div>
+        <div class="card"><span>Test Acc</span><b id="m-acc">–</b></div>
+        <div class="card"><span>Connection</span><b id="m-conn" class="small">disconnected</b></div>
+      </div>
+      <div class="progress"><div id="progress-fill"></div></div>
+
+      <div class="chart-wrap">
+        <div id="chart-3d" class="chart"></div>
+        <div class="small" style="text-align:right;padding:0 6px 6px">Rotate / zoom 3D freely — camera is preserved across updates.</div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+        <div class="chart-wrap"><div id="chart-2d" class="chart"></div></div>
+        <div class="chart-wrap"><div id="chart-curves" class="chart"></div></div>
+      </div>
+
+      <div id="replay-box" class="replay" style="display:none;margin-top:6px">
+        <b class="small" style="white-space:nowrap">Replay</b>
+        <button id="replay-play" class="btn btn-ghost" style="width:auto;padding:6px 10px">▶</button>
+        <button id="replay-pause" class="btn btn-ghost" style="width:auto;padding:6px 10px">⏸</button>
+        <input id="replay" type="range" min="0" max="0" value="0" style="flex:1" />
+        <span id="replay-label" class="small" style="min-width:78px;text-align:right">—</span>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+
+let ws = null;
+let history = [];
+let running = false;
+let live = true;
+let replayTimer = null;
+
+// Stable layout objects (runtime mutates camera; we keep refs so react preserves it)
+const layout3d = {
+  autosize:true, height:520, margin:{l:0,r:0,b:0,t:36},
+  title:{text:'🌐 3D Loss Landscape', font:{size:15,color:'#e2e8f0'}},
+  paper_bgcolor:'rgba(0,0,0,0)', plot_bgcolor:'rgba(0,0,0,0)',
+  scene:{
+    xaxis:{title:{text:'Subspace Dir 1'}, gridcolor:'#334155'},
+    yaxis:{title:{text:'Subspace Dir 2'}, gridcolor:'#334155'},
+    zaxis:{title:{text:'Loss'}, gridcolor:'#334155'},
+    camera:{eye:{x:1.6,y:1.6,z:1.2}}, bgcolor:'rgba(0,0,0,0)'
+  }
+};
+const layout2d = {
+  autosize:true, height:420, margin:{l:48,r:16,b:40,t:36},
+  title:{text:'🗺️ 2D Contour', font:{size:15,color:'#e2e8f0'}},
+  paper_bgcolor:'rgba(0,0,0,0)', plot_bgcolor:'rgba(0,0,0,0)',
+  xaxis:{title:'Direction 1', gridcolor:'#1e293b'}, yaxis:{title:'Direction 2', gridcolor:'#1e293b'}
+};
+const layoutCurves = {
+  autosize:true, height:420, margin:{l:48,r:48,b:40,t:36},
+  title:{text:'📈 Learning Curves', font:{size:15,color:'#e2e8f0'}},
+  paper_bgcolor:'rgba(0,0,0,0)', plot_bgcolor:'rgba(0,0,0,0)',
+  xaxis:{title:'Epoch', gridcolor:'#1e293b'},
+  yaxis:{title:'Loss', side:'left', gridcolor:'#1e293b'},
+  yaxis2:{title:'Accuracy', overlaying:'y', side:'right', range:[0,1.05], gridcolor:'#1e293b'}
+};
+
+function trajZ(s){
+  // keep trajectory slightly above surface so it remains visible
+  const off = 0.02;
+  // prefer the server-provided losses_history aligned with traj
+  if(s.losses_history && s.losses_history.length===s.traj_x.length) return s.losses_history.map(v=>v+off);
+  return s.traj_x.map(()=>0.5);
+}
+
+function surfaceData(s){
+  return {
+    type:'surface', x:s.x_range, y:s.y_range, z:s.loss_grid,
+    colorscale:'Spectral_r', opacity:0.85, showscale:false,
+    contours:{z:{show:true,usecolormap:true,project:{z:true}}},
+    hoverinfo:'skip'
+  };
+}
+
+function build3d(s){
+  const z = trajZ(s);
+  const last = z.length-1;
+  return [
+    surfaceData(s),
+    {type:'scatter3d', mode:'lines+markers', x:s.traj_x, y:s.traj_y, z:z,
+     line:{color:'#ef4444',width:6}, marker:{size:3,color:'#ef4444'}, name:'Path', hoverinfo:'skip'},
+    {type:'scatter3d', mode:'markers+text', x:[s.traj_x[last]], y:[s.traj_y[last]], z:[z[last]+0.03],
+     marker:{size:9,color:'#f59e0b',symbol:'diamond',line:{color:'#111',width:1.5}},
+     text:['Ep '+s.epoch], textposition:'top center', name:'Current', hoverinfo:'skip'}
+  ];
+}
+
+function build2d(s){
+  const last = s.traj_x.length-1;
+  return [
+    {type:'contour', x:s.x_range, y:s.y_range, z:s.loss_grid, colorscale:'Spectral_r',
+     contours:{coloring:'heatmap',showlabels:true}, showscale:false, hoverinfo:'skip'},
+    {type:'scatter', mode:'lines+markers', x:s.traj_x, y:s.traj_y, line:{color:'#60a5fa',width:3}, marker:{size:5,color:'#60a5fa'}, name:'Trajectory'},
+    {type:'scatter', mode:'markers', x:[s.traj_x[0]], y:[s.traj_y[0]], marker:{size:12,color:'#16a34a',symbol:'circle'}, name:'Start'},
+    {type:'scatter', mode:'markers', x:[s.traj_x[last]], y:[s.traj_y[last]], marker:{size:14,color:'#ef4444',symbol:'star'}, name:'Current'}
+  ];
+}
+
+function buildCurves(s){
+  return [
+    {type:'scatter', mode:'lines+markers', x:s.epochs_history, y:s.losses_history, name:'Loss', line:{color:'#ef4444',width:2}, marker:{size:5}},
+    {type:'scatter', mode:'lines+markers', x:s.epochs_history, y:s.accuracies_history, name:'Accuracy', yaxis:'y2', line:{color:'#10b981',width:2}, marker:{size:5}}
+  ];
+}
+
+function updateMetrics(s){
+  $('m-epoch').textContent = s.epoch + ' / ' + s.total_epochs;
+  $('m-loss').textContent = s.test_loss.toFixed(4);
+  $('m-acc').textContent = (s.test_acc*100).toFixed(1)+'%';
+  $('progress-fill').style.width = s.total_epochs ? (100*s.epoch/s.total_epochs)+'%' : '0%';
+}
+
+function updateCharts(s){
+  // react = in-place update, camera preserved, no flicker
+  Plotly.react('chart-3d', build3d(s), layout3d, {responsive:true, displayModeBar:true});
+  Plotly.react('chart-2d', build2d(s), layout2d, {responsive:true, displayModeBar:true});
+  Plotly.react('chart-curves', buildCurves(s), layoutCurves, {responsive:true, displayModeBar:true});
+}
+
+function setConn(on){
+  $('conn-dot').className = 'dot' + (on?' on':'');
+  $('m-conn').textContent = on ? 'connected' : 'disconnected';
+  $('m-conn').style.color = on ? '#86efac' : '#f87171';
+}
+
+function handleMsg(m){
+  if(m.event==='connected'){ setConn(true); return; }
+  if(m.event==='started'){
+    history = []; running = true; live = true;
+    $('start-btn').disabled = true; $('stop-btn').disabled = false;
+    $('status').textContent = '🔄 Training in progress…';
+    $('replay-box').style.display = 'none';
+    pauseReplay();
+    return;
+  }
+  if(m.event==='snapshot'){
+    history.push(m);
+    updateMetrics(m);
+    if(live) updateCharts(m);
+    if(m.status==='completed'){
+      // will also get a trailing "finished" event
+    }
+    return;
+  }
+  if(m.event==='finished'){
+    running = false;
+    $('start-btn').disabled = false; $('stop-btn').disabled = true;
+    $('status').textContent = '✅ Training completed — use Replay below';
+    if(history.length){ enableReplay(); }
+    return;
+  }
+  if(m.event==='error'){
+    running = false;
+    $('start-btn').disabled = false; $('stop-btn').disabled = true;
+    $('status').textContent = '❌ ' + m.message;
+    console.error(m.message);
+  }
+}
+
+function openWS(){
+  if(ws && (ws.readyState===WebSocket.OPEN || ws.readyState===WebSocket.CONNECTING)) return;
+  ws = new WebSocket(wsUrl);
+  ws.onopen = ()=>{ setConn(true); $('status').textContent='● Connected — ready'; };
+  ws.onmessage = ev => { try{ handleMsg(JSON.parse(ev.data)); }catch(e){ console.error(e); } };
+  ws.onclose = ()=>{ setConn(false); if(running){ setTimeout(openWS,800); } else { $('status').textContent='○ Disconnected'; } };
+  ws.onerror = ()=>{ setConn(false); try{ ws.close(); }catch(e){} };
+}
+
+// --- replay
+function enableReplay(){
+  const box = $('replay-box');
+  box.style.display = 'flex';
+  const sl = $('replay');
+  sl.max = String(Math.max(0, history.length-1));
+  sl.value = String(history.length-1);
+  $('replay-label').textContent = 'Ep ' + history[history.length-1].epoch;
+  // keep charts showing the final state (already live). Slider scrubs history.
+  live = false;
+}
+
+function showFrame(i){
+  const s = history[i];
+  if(!s) return;
+  $('replay').value = String(i);
+  $('replay-label').textContent = 'Ep ' + s.epoch;
+  updateMetrics(s);
+  updateCharts(s);
+}
+
+function playReplay(){
+  live = false;
+  pauseReplay();
+  let i = parseInt($('replay').value,10);
+  if(Number.isNaN(i)) i = 0;
+  replayTimer = setInterval(()=>{
+    i += 1;
+    if(i >= history.length){ clearInterval(replayTimer); replayTimer=null; return; }
+    showFrame(i);
+  }, 130);
+}
+function pauseReplay(){ if(replayTimer){ clearInterval(replayTimer); replayTimer=null; } }
+
+// --- controls
+function readCfg(){
+  return {
+    dataset: $('dataset').value,
+    optimizer: $('optimizer').value,
+    lr: parseFloat($('lr').value),
+    epochs: parseInt($('epochs').value,10),
+    use_skip: $('use-skip').checked,
+    layers: parseInt($('layers').value,10),
+    grid_res: parseInt($('gridres').value,10),
+    surface_update_interval: parseInt($('interval').value,10)
+  };
+}
+
+$('start-btn').addEventListener('click', async ()=>{
+  const cfg = readCfg();
+  if(!ws || ws.readyState!==WebSocket.OPEN) openWS();
+  $('status').textContent = '⏳ Starting…';
+  try{
+    const r = await fetch('/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+    const j = await r.json();
+    if(j.status==='queued') $('status').textContent='⏳ Queued — stopping current run…';
+  }catch(e){ $('status').textContent='❌ Failed to start: '+e; }
+});
+
+$('stop-btn').addEventListener('click', async ()=>{
+  try{ await fetch('/stop',{method:'POST'}); $('status').textContent='⏹ Stopping…'; }catch(e){}
+  pauseReplay();
+});
+
+$('replay').addEventListener('input', e=>{ pauseReplay(); live = false; showFrame(parseInt(e.target.value,10)); });
+$('replay-play').addEventListener('click', playReplay);
+$('replay-pause').addEventListener('click', pauseReplay);
+
+// init: placeholders so axes show before first run
+Plotly.newPlot('chart-3d', [{type:'surface', z:[[0,0],[0,0]], showscale:false, colorscale:'Spectral_r', opacity:0.3}], layout3d, {responsive:true});
+Plotly.newPlot('chart-2d', [{type:'contour', z:[[0,0],[0,0]], colorscale:'Spectral_r', showscale:false}], layout2d, {responsive:true});
+Plotly.newPlot('chart-curves', [{type:'scatter', x:[0], y:[0], name:'Loss', line:{color:'#ef4444'}},{type:'scatter', x:[0], y:[0], name:'Acc', yaxis:'y2', line:{color:'#10b981'}}], layoutCurves, {responsive:true});
+
+openWS();
+</script>
+</body>
+</html>
