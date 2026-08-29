@@ -9,7 +9,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from sklearn.decomposition import PCA
 from typing import Generator, Dict, Any
 
 from models import DeepMLP
@@ -173,20 +172,12 @@ def train_with_live_stream(
         accuracies_history.append(test_acc)
         epochs_history.append(epoch)
 
-        # Update 2D projection subspace (PCA over current collected trajectory)
-        weights_arr = np.array(raw_weights_history)
-        if len(weights_arr) >= 3:
-            anchor = weights_arr[-1]  # center around current weights
-            centered = weights_arr - anchor
-            pca = PCA(n_components=2)
-            traj_2d = pca.fit_transform(centered)
-            v1 = pca.components_[0]
-            v2 = pca.components_[1]
-        else:
-            v1 = d1
-            v2 = d2
-            anchor = w0
-            traj_2d = np.array([[np.dot(w - anchor, v1), np.dot(w - anchor, v2)] for w in weights_arr])
+        # Project onto a FIXED 2D basis (random orthogonal pair chosen once at
+        # start). The loss surface therefore keeps a STABLE pose across every
+        # update instead of being re-fit (and morphing) every epoch.
+        v1 = d1
+        v2 = d2
+        traj_2d = np.array([[np.dot(w - w0, v1), np.dot(w - w0, v2)] for w in raw_weights_history])
 
         # Recalculate loss grid at specified intervals or final epoch
         if epoch % surface_update_interval == 0 or epoch == epochs:
@@ -195,11 +186,21 @@ def train_with_live_stream(
             x_margin = max(abs(x_max - x_min) * 0.4, 0.5)
             y_margin = max(abs(y_max - y_min) * 0.4, 0.5)
 
-            x_range = np.linspace(x_min - x_margin, x_max + x_margin, grid_resolution)
-            y_range = np.linspace(y_min - y_margin, y_max + y_margin, grid_resolution)
+            # Expand-only viewing window: the view pans/zooms out monotonically,
+            # so the surface never "jumps back" to a new pose between updates.
+            x_range = np.linspace(
+                min(x_min - x_margin, x_range[0]),
+                max(x_max + x_margin, x_range[-1]),
+                grid_resolution,
+            )
+            y_range = np.linspace(
+                min(y_min - y_margin, y_range[0]),
+                max(y_max + y_margin, y_range[-1]),
+                grid_resolution,
+            )
 
             current_loss_grid = compute_live_grid_surface(
-                model, anchor, v1, v2, X_train, y_train, x_range, y_range, criterion
+                model, w0, v1, v2, X_train, y_train, x_range, y_range, criterion
             )
 
         # Yield real-time snapshot
