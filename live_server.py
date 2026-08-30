@@ -8,6 +8,10 @@ camera view is preserved.
 """
 
 import asyncio
+import re
+import shutil
+import subprocess
+import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -68,14 +72,18 @@ def _snapshot_to_json(s: dict) -> dict:
         "train_loss": float(s["train_loss"]),
         "test_loss": float(s["test_loss"]),
         "test_acc": float(s["test_acc"]),
+        "train_acc": float(s["train_acc"]),
         "epochs_history": list(s["epochs_history"]),
         "losses_history": list(s["losses_history"]),
         "accuracies_history": list(s["accuracies_history"]),
+        "train_losses_history": list(s["train_losses_history"]),
+        "train_accuracies_history": list(s["train_accuracies_history"]),
         "traj_x": s["traj_coords_2d"][:, 0].tolist(),
         "traj_y": s["traj_coords_2d"][:, 1].tolist(),
         "x_range": s["x_range"].tolist(),
         "y_range": s["y_range"].tolist(),
         "loss_grid": s["loss_grid"].tolist(),
+        "loss_grid_train": s["loss_grid_train"].tolist(),
         "status": s["status"],
     }
 
@@ -151,6 +159,42 @@ async def lifespan(_app: FastAPI):
     _stop_event.set()
 
 
+def start_cloudflared(port: int) -> Optional[subprocess.Popen]:
+    """
+    Launch a quick cloudflared tunnel in front of the local dashboard and print
+    the assigned public URL as soon as it is created. Returns the process so the
+    caller can terminate it on shutdown.
+    """
+    binary = shutil.which("cloudflared")
+    if binary is None:
+        print("⚠️  cloudflared not found on PATH — skipping tunnel. (install: "
+              "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)")
+        return None
+    proc = subprocess.Popen(
+        [binary, "tunnel", "--url", f"http://localhost:{port}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    _URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+    def _reader(stream):
+        try:
+            for line in stream:
+                m = _URL_RE.search(line)
+                if m:
+                    print(f"\n  🌐 Public URL: {m.group(0)}\n", flush=True)
+                    return
+        except ValueError:
+            pass
+
+    for stream in (proc.stdout, proc.stderr):
+        threading.Thread(target=_reader, args=(stream,), daemon=True).start()
+    print(f"⏳ Starting cloudflared tunnel → http://localhost:{port} …", flush=True)
+    return proc
+
+
 app = FastAPI(title="Live Loss Landscape Monitor", lifespan=lifespan)
 
 
@@ -199,4 +243,11 @@ async def ws_endpoint(websocket: WebSocket) -> None:
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host=HOST, port=PORT, log_level="info")
+    tunnel = None
+    if any(a == "cloudflared" or a == "--tunnel" for a in sys.argv[1:]):
+        tunnel = start_cloudflared(PORT)
+    try:
+        uvicorn.run(app, host=HOST, port=PORT, log_level="info")
+    finally:
+        if tunnel is not None:
+            tunnel.terminate()
