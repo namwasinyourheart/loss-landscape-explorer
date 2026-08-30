@@ -39,8 +39,9 @@
   .progress > div{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),#a78bfa);transition:width .25s ease}
   .chart-wrap{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:8px;margin-bottom:14px;overflow:hidden}
   .chart{width:100%;min-height:340px}
-  #chart-3d{min-height:520px}
-  #chart-2d,#chart-curves{min-height:420px}
+  #chart-3d-train,#chart-3d-test{min-height:430px}
+  #chart-2d-train,#chart-2d-test{min-height:360px}
+  #chart-curves{min-height:400px}
   .replay{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:10px 12px}
   .replay .spacer{flex:1}
   .small{font-size:12px;color:var(--muted)}
@@ -99,6 +100,12 @@
       <label>Surface Re-projection Interval (epochs) — <span id="interval-val">4</span></label>
       <input id="interval" type="range" min="1" max="10" step="1" value="4" oninput="document.getElementById('interval-val').textContent=this.value" />
 
+      <label>Chart Style</label>
+      <select id="style">
+        <option value="classic" selected>Classic (jet + white path)</option>
+        <option value="modern">Modern (Spectral)</option>
+      </select>
+
       <label class="check"><input id="use-skip" type="checkbox" checked /> Use Skip Connections (ResNet)</label>
 
       <button id="start-btn" class="btn btn-primary">🚀 Start Live Training</button>
@@ -115,15 +122,23 @@
       </div>
       <div class="progress"><div id="progress-fill"></div></div>
 
-      <div class="chart-wrap">
-        <div id="chart-3d" class="chart"></div>
-        <div class="small" style="text-align:right;padding:0 6px 6px">Rotate / zoom 3D freely — camera is preserved across updates.</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+        <div class="chart-wrap">
+          <div class="small" style="padding:0 4px 4px;color:#cbd5e1"><b>Train split</b> — loss &amp; trajectory (train set)</div>
+          <div id="chart-3d-train" class="chart"></div>
+        </div>
+        <div class="chart-wrap">
+          <div class="small" style="padding:0 4px 4px;color:#cbd5e1"><b>Test split</b> — loss &amp; trajectory (test set)</div>
+          <div id="chart-3d-test" class="chart"></div>
+        </div>
       </div>
 
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
-        <div class="chart-wrap"><div id="chart-2d" class="chart"></div></div>
-        <div class="chart-wrap"><div id="chart-curves" class="chart"></div></div>
+        <div class="chart-wrap"><div id="chart-2d-train" class="chart"></div></div>
+        <div class="chart-wrap"><div id="chart-2d-test" class="chart"></div></div>
       </div>
+
+      <div class="chart-wrap"><div id="chart-curves" class="chart"></div></div>
 
       <div id="replay-box" class="replay" style="display:none;margin-top:6px">
         <b class="small" style="white-space:nowrap">Replay</b>
@@ -145,80 +160,160 @@ let history = [];
 let running = false;
 let live = true;
 let replayTimer = null;
+let selectedIdx = -1; // cross-chart selection: index into history
+let lastSnap = null;  // most recent snapshot (for re-render on style switch)
+let styleMode = 'classic'; // 'classic' | 'modern'
 
 // Stable layout objects (runtime mutates camera; we keep refs so react preserves it)
-const layout3d = {
-  autosize:true, height:520, margin:{l:0,r:0,b:0,t:36},
-  title:{text:'🌐 3D Loss Landscape', font:{size:15,color:'#e2e8f0'}},
+const layout3dTrain = {
+  autosize:true, height:430, margin:{l:0,r:0,b:0,t:36},
+  title:{text:'🌐 3D Loss — Train', font:{size:15,color:'#e2e8f0'}},
   paper_bgcolor:'rgba(0,0,0,0)', plot_bgcolor:'rgba(0,0,0,0)',
   scene:{
     xaxis:{title:{text:'Subspace Dir 1'}, gridcolor:'#334155'},
     yaxis:{title:{text:'Subspace Dir 2'}, gridcolor:'#334155'},
-    zaxis:{title:{text:'Loss'}, gridcolor:'#334155'},
+    zaxis:{title:{text:'Train Loss'}, gridcolor:'#334155'},
     camera:{eye:{x:1.6,y:1.6,z:1.2}}, bgcolor:'rgba(0,0,0,0)'
   }
 };
-const layout2d = {
-  autosize:true, height:420, margin:{l:48,r:16,b:40,t:36},
-  title:{text:'🗺️ 2D Contour', font:{size:15,color:'#e2e8f0'}},
+const layout3dTest = {
+  autosize:true, height:430, margin:{l:0,r:0,b:0,t:36},
+  title:{text:'🌐 3D Loss — Test', font:{size:15,color:'#e2e8f0'}},
   paper_bgcolor:'rgba(0,0,0,0)', plot_bgcolor:'rgba(0,0,0,0)',
-  xaxis:{title:'Direction 1', gridcolor:'#1e293b'}, yaxis:{title:'Direction 2', gridcolor:'#1e293b'}
+  scene:{
+    xaxis:{title:{text:'Subspace Dir 1'}, gridcolor:'#334155'},
+    yaxis:{title:{text:'Subspace Dir 2'}, gridcolor:'#334155'},
+    zaxis:{title:{text:'Test Loss'}, gridcolor:'#334155'},
+    camera:{eye:{x:1.6,y:1.6,z:1.2}}, bgcolor:'rgba(0,0,0,0)'
+  }
+};
+const layout2dTrain = {
+  autosize:true, height:360, margin:{l:48,r:16,b:40,t:36},
+  title:{text:'🗺️ 2D Contour — Train', font:{size:15,color:'#e2e8f0'}},
+  paper_bgcolor:'rgba(0,0,0,0)', plot_bgcolor:'rgba(0,0,0,0)',
+  xaxis:{title:'Direction 1', gridcolor:'#1e293b'}, yaxis:{title:'Direction 2', gridcolor:'#1e293b'},
+  showlegend:true, legend:{font:{size:11,color:'#cbd5e1'}, bgcolor:'rgba(0,0,0,0)'}
+};
+const layout2dTest = {
+  autosize:true, height:360, margin:{l:48,r:16,b:40,t:36},
+  title:{text:'🗺️ 2D Contour — Test', font:{size:15,color:'#e2e8f0'}},
+  paper_bgcolor:'rgba(0,0,0,0)', plot_bgcolor:'rgba(0,0,0,0)',
+  xaxis:{title:'Direction 1', gridcolor:'#1e293b'}, yaxis:{title:'Direction 2', gridcolor:'#1e293b'},
+  showlegend:true, legend:{font:{size:11,color:'#cbd5e1'}, bgcolor:'rgba(0,0,0,0)'}
 };
 const layoutCurves = {
-  autosize:true, height:420, margin:{l:48,r:48,b:40,t:36},
-  title:{text:'📈 Learning Curves', font:{size:15,color:'#e2e8f0'}},
+  autosize:true, height:400, margin:{l:48,r:48,b:40,t:36},
+  title:{text:'📈 Learning Curves — Train vs Test', font:{size:15,color:'#e2e8f0'}},
   paper_bgcolor:'rgba(0,0,0,0)', plot_bgcolor:'rgba(0,0,0,0)',
   xaxis:{title:'Epoch', gridcolor:'#1e293b'},
   yaxis:{title:'Loss', side:'left', gridcolor:'#1e293b'},
-  yaxis2:{title:'Accuracy', overlaying:'y', side:'right', range:[0,1.05], gridcolor:'#1e293b'}
+  yaxis2:{title:'Accuracy', overlaying:'y', side:'right', range:[0,1.05], gridcolor:'#1e293b'},
+  showlegend:true, legend:{font:{size:11,color:'#cbd5e1'}, bgcolor:'rgba(0,0,0,0)', orientation:'h', y:1.12}
 };
 
-function trajZ(s){
+function trajZFrom(losses){
   // keep trajectory slightly above surface so it remains visible
   const off = 0.02;
-  // prefer the server-provided losses_history aligned with traj
-  if(s.losses_history && s.losses_history.length===s.traj_x.length) return s.losses_history.map(v=>v+off);
-  return s.traj_x.map(()=>0.5);
+  if(losses && losses.length) return losses.map(v=>v+off);
+  return [];
 }
 
-function surfaceData(s){
-  return {
-    type:'surface', x:s.x_range, y:s.y_range, z:s.loss_grid,
-    colorscale:'Spectral_r', opacity:0.85, showscale:false,
-    contours:{z:{show:true,usecolormap:true,project:{z:true}}},
+function clipGrid(grid){
+  // compress outlying spikes so valleys/peaks use the full color range
+  const flat = grid.flat();
+  const sorted = flat.slice().sort((a,b)=>a-b);
+  const hi = sorted[Math.floor(sorted.length*0.97)] || 1;
+  return grid.map(row=>row.map(v=>v>hi?hi:v));
+}
+
+function surfaceData(s, grid){
+  const classic = styleMode==='classic';
+  const surf = {
+    type:'surface', x:s.x_range, y:s.y_range, z:clipGrid(grid),
+    colorscale: classic ? 'Jet' : 'Spectral_r',
+    opacity: classic ? 1 : 0.85, showscale:false,
     hoverinfo:'skip'
   };
+  if(classic){
+    // black x/y contour lines approximate the matplotlib wireframe mesh
+    surf.contours = {x:{show:true,color:'#111',width:0.4}, y:{show:true,color:'#111',width:0.4}};
+  }else{
+    surf.contours = {z:{show:true,usecolormap:true,project:{z:true}}};
+  }
+  return surf;
 }
 
-function build3d(s){
-  const z = trajZ(s);
-  const last = z.length-1;
-  return [
-    surfaceData(s),
+function build3d(s, grid, losses){
+  const classic = styleMode==='classic';
+  const z = trajZFrom(losses);
+  const last = Math.min(z.length, s.traj_x.length)-1;
+  const pathLine = classic ? {color:'white',width:5,dash:'dash'} : {color:'#ef4444',width:6};
+  const pathMarker = classic
+    ? {size:4,color:'white',line:{color:'#111',width:1}}
+    : {size:3,color:'#ef4444'};
+  const traces = [
+    surfaceData(s, grid),
     {type:'scatter3d', mode:'lines+markers', x:s.traj_x, y:s.traj_y, z:z,
-     line:{color:'#ef4444',width:6}, marker:{size:3,color:'#ef4444'}, name:'Path', hoverinfo:'skip'},
-    {type:'scatter3d', mode:'markers+text', x:[s.traj_x[last]], y:[s.traj_y[last]], z:[z[last]+0.03],
-     marker:{size:9,color:'#f59e0b',symbol:'diamond',line:{color:'#111',width:1.5}},
-     text:['Ep '+s.epoch], textposition:'top center', name:'Current', hoverinfo:'skip'}
+     line:pathLine, marker:pathMarker, name:'Path', hoverinfo:'skip'}
   ];
+  if(classic && s.traj_x.length){
+    // classic illustration marks start & end with white circles
+    traces.push({type:'scatter3d', mode:'markers', x:[s.traj_x[0]], y:[s.traj_y[0]], z:[z[0]+0.03],
+      marker:{size:10,color:'white',symbol:'circle',line:{color:'#111',width:1.5}}, name:'Start', hoverinfo:'skip'});
+  }
+  if(last>=0){
+    const curMarker = classic
+      ? {size:11,color:'white',symbol:'circle',line:{color:'#111',width:1.5}}
+      : {size:9,color:'#f59e0b',symbol:'diamond',line:{color:'#111',width:1.5}};
+    traces.push({type:'scatter3d', mode:'markers+text', x:[s.traj_x[last]], y:[s.traj_y[last]], z:[z[last]+0.03],
+      marker:curMarker, text:['Ep '+s.epoch], textposition:'top center', name:'Current', hoverinfo:'skip'});
+  }
+  if(selectedIdx>=0 && selectedIdx < s.traj_x.length && selectedIdx < z.length){
+    traces.push({type:'scatter3d', mode:'markers', x:[s.traj_x[selectedIdx]], y:[s.traj_y[selectedIdx]], z:[z[selectedIdx]+0.06],
+      marker:{size:13,color:'#fbbf24',symbol:'cross',line:{color:'#111',width:2}}, name:'Selected', hoverinfo:'skip'});
+  }
+  return traces;
 }
 
-function build2d(s){
+function build2d(s, grid){
   const last = s.traj_x.length-1;
-  return [
-    {type:'contour', x:s.x_range, y:s.y_range, z:s.loss_grid, colorscale:'Spectral_r',
+  const traces = [
+    {type:'contour', x:s.x_range, y:s.y_range, z:clipGrid(grid),
+     colorscale: styleMode==='classic' ? 'Jet' : 'Spectral_r',
      contours:{coloring:'heatmap',showlabels:true}, showscale:false, hoverinfo:'skip'},
     {type:'scatter', mode:'lines+markers', x:s.traj_x, y:s.traj_y, line:{color:'#60a5fa',width:3}, marker:{size:5,color:'#60a5fa'}, name:'Trajectory'},
     {type:'scatter', mode:'markers', x:[s.traj_x[0]], y:[s.traj_y[0]], marker:{size:12,color:'#16a34a',symbol:'circle'}, name:'Start'},
     {type:'scatter', mode:'markers', x:[s.traj_x[last]], y:[s.traj_y[last]], marker:{size:14,color:'#ef4444',symbol:'star'}, name:'Current'}
   ];
+  if(selectedIdx>=0 && selectedIdx < s.traj_x.length){
+    traces.push({type:'scatter', mode:'markers', x:[s.traj_x[selectedIdx]], y:[s.traj_y[selectedIdx]],
+      marker:{size:15,color:'#fbbf24',symbol:'circle',line:{color:'#111',width:2}}, name:'Selected'});
+  }
+  return traces;
 }
 
 function buildCurves(s){
-  return [
-    {type:'scatter', mode:'lines+markers', x:s.epochs_history, y:s.losses_history, name:'Loss', line:{color:'#ef4444',width:2}, marker:{size:5}},
-    {type:'scatter', mode:'lines+markers', x:s.epochs_history, y:s.accuracies_history, name:'Accuracy', yaxis:'y2', line:{color:'#10b981',width:2}, marker:{size:5}}
+  const traces = [
+    {type:'scatter', mode:'lines+markers', x:s.epochs_history, y:s.losses_history, name:'Loss (test)', line:{color:'#ef4444',width:2}, marker:{size:5}},
+    {type:'scatter', mode:'lines+markers', x:s.epochs_history, y:s.train_losses_history, name:'Loss (train)', line:{color:'#a78bfa',width:2,dash:'dot'}, marker:{size:5}},
+    {type:'scatter', mode:'lines+markers', x:s.epochs_history, y:s.accuracies_history, name:'Accuracy (test)', yaxis:'y2', line:{color:'#10b981',width:2}, marker:{size:5}},
+    {type:'scatter', mode:'lines+markers', x:s.epochs_history, y:s.train_accuracies_history, name:'Accuracy (train)', yaxis:'y2', line:{color:'#22d3ee',width:2,dash:'dot'}, marker:{size:5}}
   ];
+  if(selectedIdx>=0 && selectedIdx < s.epochs_history.length){
+    const e = s.epochs_history[selectedIdx];
+    const allLoss = s.losses_history.concat(s.train_losses_history);
+    const lo = Math.min.apply(null, allLoss), hi = Math.max.apply(null, allLoss);
+    const pad = (hi-lo)*0.08 || 0.1;
+    traces.push({type:'scatter', mode:'lines', x:[e,e], y:[lo-pad, hi+pad], name:'Selected',
+      line:{color:'#fbbf24',width:2,dash:'dash'}, hoverinfo:'skip', showlegend:false});
+    const selMark = (yArr, yaxis) => ({type:'scatter', mode:'markers', x:[e], y:[yArr[selectedIdx]], yaxis,
+      marker:{size:11,color:'#fbbf24',symbol:'circle',line:{color:'#111',width:2}}, hoverinfo:'skip', showlegend:false});
+    traces.push(selMark(s.losses_history));
+    traces.push(selMark(s.train_losses_history));
+    traces.push(selMark(s.accuracies_history, 'y2'));
+    traces.push(selMark(s.train_accuracies_history, 'y2'));
+  }
+  return traces;
 }
 
 function updateMetrics(s){
@@ -230,8 +325,10 @@ function updateMetrics(s){
 
 function updateCharts(s){
   // react = in-place update, camera preserved, no flicker
-  Plotly.react('chart-3d', build3d(s), layout3d, {responsive:true, displayModeBar:true});
-  Plotly.react('chart-2d', build2d(s), layout2d, {responsive:true, displayModeBar:true});
+  Plotly.react('chart-3d-train', build3d(s, s.loss_grid_train, s.train_losses_history), layout3dTrain, {responsive:true, displayModeBar:true});
+  Plotly.react('chart-3d-test',  build3d(s, s.loss_grid,        s.losses_history),        layout3dTest,  {responsive:true, displayModeBar:true});
+  Plotly.react('chart-2d-train', build2d(s, s.loss_grid_train), layout2dTrain, {responsive:true, displayModeBar:true});
+  Plotly.react('chart-2d-test',  build2d(s, s.loss_grid),       layout2dTest,  {responsive:true, displayModeBar:true});
   Plotly.react('chart-curves', buildCurves(s), layoutCurves, {responsive:true, displayModeBar:true});
 }
 
@@ -244,7 +341,7 @@ function setConn(on){
 function handleMsg(m){
   if(m.event==='connected'){ setConn(true); return; }
   if(m.event==='started'){
-    history = []; running = true; live = true;
+    history = []; running = true; live = true; selectedIdx = -1;
     $('start-btn').disabled = true; $('stop-btn').disabled = false;
     $('status').textContent = '🔄 Training in progress…';
     $('replay-box').style.display = 'none';
@@ -253,6 +350,7 @@ function handleMsg(m){
   }
   if(m.event==='snapshot'){
     history.push(m);
+    lastSnap = m;
     updateMetrics(m);
     if(live) updateCharts(m);
     if(m.status==='completed'){
@@ -285,14 +383,49 @@ function openWS(){
 }
 
 // --- replay
+function selectSnapshot(i){
+  selectedIdx = i;
+  pauseReplay();
+  live = false;
+  $('replay-box').style.display = 'flex';
+  const sl = $('replay');
+  sl.max = String(Math.max(0, history.length-1));
+  sl.value = String(i);
+  $('replay-label').textContent = 'Ep ' + history[i].epoch;
+  updateMetrics(history[i]);
+  updateCharts(history[i]);
+}
+
+function bindChartClicks(){
+  const targets = [
+    ['chart-3d-train', ['Path']],
+    ['chart-3d-test', ['Path']],
+    ['chart-2d-train', ['Trajectory']],
+    ['chart-2d-test', ['Trajectory']],
+    ['chart-curves', ['Loss (test)','Loss (train)','Accuracy (test)','Accuracy (train)']]
+  ];
+  targets.forEach(([id, names])=>{
+    $(id).on('plotly_click', e=>{
+      if(!e || !e.points || !e.points.length) return;
+      const p = e.points[0];
+      if(!names.includes(p.data.name)) return;
+      const i = p.pointNumber;
+      if(!Number.isInteger(i) || i<0 || !history[i]) return;
+      selectSnapshot(i);
+    });
+  });
+}
+
 function enableReplay(){
   const box = $('replay-box');
   box.style.display = 'flex';
   const sl = $('replay');
   sl.max = String(Math.max(0, history.length-1));
-  sl.value = String(history.length-1);
-  $('replay-label').textContent = 'Ep ' + history[history.length-1].epoch;
-  // keep charts showing the final state (already live). Slider scrubs history.
+  const last = history.length-1;
+  const show = (selectedIdx>=0 && selectedIdx<=last) ? selectedIdx : last;
+  sl.value = String(show);
+  $('replay-label').textContent = 'Ep ' + history[show].epoch;
+  // keep charts showing the selected (or final) state. Slider scrubs history.
   live = false;
 }
 
@@ -351,11 +484,24 @@ $('stop-btn').addEventListener('click', async ()=>{
 $('replay').addEventListener('input', e=>{ pauseReplay(); live = false; showFrame(parseInt(e.target.value,10)); });
 $('replay-play').addEventListener('click', playReplay);
 $('replay-pause').addEventListener('click', pauseReplay);
+$('style').addEventListener('change', e=>{
+  styleMode = e.target.value;
+  const src = lastSnap || (history.length ? history[history.length-1] : null);
+  if(src) updateCharts(src);
+});
 
 // init: placeholders so axes show before first run
-Plotly.newPlot('chart-3d', [{type:'surface', z:[[0,0],[0,0]], showscale:false, colorscale:'Spectral_r', opacity:0.3}], layout3d, {responsive:true});
-Plotly.newPlot('chart-2d', [{type:'contour', z:[[0,0],[0,0]], colorscale:'Spectral_r', showscale:false}], layout2d, {responsive:true});
-Plotly.newPlot('chart-curves', [{type:'scatter', x:[0], y:[0], name:'Loss', line:{color:'#ef4444'}},{type:'scatter', x:[0], y:[0], name:'Acc', yaxis:'y2', line:{color:'#10b981'}}], layoutCurves, {responsive:true});
+Plotly.newPlot('chart-3d-train', [{type:'surface', z:[[0,0],[0,0]], showscale:false, colorscale:'Spectral_r', opacity:0.3}], layout3dTrain, {responsive:true});
+Plotly.newPlot('chart-3d-test', [{type:'surface', z:[[0,0],[0,0]], showscale:false, colorscale:'Spectral_r', opacity:0.3}], layout3dTest, {responsive:true});
+Plotly.newPlot('chart-2d-train', [{type:'contour', z:[[0,0],[0,0]], colorscale:'Spectral_r', showscale:false}], layout2dTrain, {responsive:true});
+Plotly.newPlot('chart-2d-test', [{type:'contour', z:[[0,0],[0,0]], colorscale:'Spectral_r', showscale:false}], layout2dTest, {responsive:true});
+Plotly.newPlot('chart-curves', [
+  {type:'scatter', x:[0], y:[0], name:'Loss (test)', line:{color:'#ef4444'}},
+  {type:'scatter', x:[0], y:[0], name:'Loss (train)', line:{color:'#a78bfa'}},
+  {type:'scatter', x:[0], y:[0], name:'Accuracy (test)', yaxis:'y2', line:{color:'#10b981'}},
+  {type:'scatter', x:[0], y:[0], name:'Accuracy (train)', yaxis:'y2', line:{color:'#22d3ee'}}
+], layoutCurves, {responsive:true});
+bindChartClicks();
 
 openWS();
 </script>
