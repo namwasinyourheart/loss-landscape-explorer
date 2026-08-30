@@ -28,6 +28,40 @@ def set_flattened_weights(model: nn.Module, flat_params: torch.Tensor):
         offset += numel
 
 
+def filter_normalized_basis(model: nn.Module, anchor_weights: np.ndarray):
+    """
+    Build an orthogonal 2D basis whose directions are filtered/normalized as in
+    Li et al. (2018). Each layer block is random, per-filter normalized, and
+    made orthogonal to the anchor (current weights). The pair is scaled so the
+    perturbation magnitude is comparable to the anchor weight norm. Without
+    this, random unit directions in high-dimensional parameter space (each
+    component ~1/sqrt(N)) perturb the weights too little for the loss surface
+    to show any valleys or peaks -- it appears flat.
+    """
+    def _random_norm_dir(seed: int) -> np.ndarray:
+        rng = np.random.RandomState(seed)
+        blocks = []
+        for p in model.parameters():
+            v = rng.randn(*p.shape).astype(np.float64)
+            if v.ndim >= 2:
+                vf = v.reshape(v.shape[0], -1)
+                vf /= np.linalg.norm(vf, axis=1, keepdims=True) + 1e-8
+            blocks.append(v.reshape(-1))
+        v = np.concatenate(blocks)
+        # orthogonal to the anchor so the origin of the plot is the current model
+        v = v - np.dot(v, anchor_weights) / np.dot(anchor_weights, anchor_weights) * anchor_weights
+        return v
+
+    v1 = _random_norm_dir(0)
+    v1 = v1 / (np.linalg.norm(v1) + 1e-8)
+    v2 = _random_norm_dir(1)
+    v2 = v2 - np.dot(v2, v1) * v1
+    v2 = v2 / (np.linalg.norm(v2) + 1e-8)
+
+    scale = np.linalg.norm(anchor_weights) * 0.6
+    return v1 * scale, v2 * scale
+
+
 def compute_live_grid_surface(
     model_template: nn.Module,
     anchor_weights: np.ndarray,
@@ -94,9 +128,11 @@ def train_with_live_stream(
 
     # Track full trajectory of raw weight vectors
     raw_weights_history = []
+    epochs_history = []
     losses_history = []
     accuracies_history = []
-    epochs_history = []
+    train_losses_history = []
+    train_accuracies_history = []
 
     # Initial snapshot (Epoch 0)
     w0 = get_flattened_weights(model).cpu().numpy()
@@ -104,27 +140,32 @@ def train_with_live_stream(
 
     model.eval()
     with torch.no_grad():
+        train_out = model(X_train)
+        init_train_loss = criterion(train_out, y_train).item()
+        init_train_acc = (train_out.argmax(dim=-1) == y_train).float().mean().item()
         test_out = model(X_test)
-        init_loss = criterion(test_out, y_test).item()
-        init_acc = (test_out.argmax(dim=-1) == y_test).float().mean().item()
+        init_test_loss = criterion(test_out, y_test).item()
+        init_test_acc = (test_out.argmax(dim=-1) == y_test).float().mean().item()
 
-    losses_history.append(init_loss)
-    accuracies_history.append(init_acc)
     epochs_history.append(0)
+    losses_history.append(init_test_loss)
+    accuracies_history.append(init_test_acc)
+    train_losses_history.append(init_train_loss)
+    train_accuracies_history.append(init_train_acc)
 
-    # Initial random orthogonal basis (filter normalized) until we have enough steps for PCA
-    rng = np.random.RandomState(42)
-    dim = len(w0)
-    d1 = rng.randn(dim)
-    d1 /= np.linalg.norm(d1)
-    d2 = rng.randn(dim)
-    d2 -= np.dot(d2, d1) * d1
-    d2 /= np.linalg.norm(d2)
+    # Fixed 2D subspace whose directions are filter-normalized and scaled to
+    # the anchor weight norm. The map keeps a STABLE pose across every update,
+    # and the scale makes real valleys/peaks visible (random unit vectors would
+    # leave the surface looking flat).
+    d1, d2 = filter_normalized_basis(model, w0)
 
     anchor = w0.copy()
     x_range = np.linspace(-1.5, 1.5, grid_resolution)
     y_range = np.linspace(-1.5, 1.5, grid_resolution)
-    current_loss_grid = compute_live_grid_surface(
+    current_loss_grid_test = compute_live_grid_surface(
+        model, anchor, d1, d2, X_test, y_test, x_range, y_range, criterion
+    )
+    current_loss_grid_train = compute_live_grid_surface(
         model, anchor, d1, d2, X_train, y_train, x_range, y_range, criterion
     )
 
@@ -132,45 +173,50 @@ def train_with_live_stream(
     yield {
         "epoch": 0,
         "total_epochs": epochs,
-        "train_loss": init_loss,
-        "test_loss": init_loss,
-        "test_acc": init_acc,
+        "train_loss": init_train_loss,
+        "test_loss": init_test_loss,
+        "test_acc": init_test_acc,
+        "train_acc": init_train_acc,
         "epochs_history": list(epochs_history),
         "losses_history": list(losses_history),
         "accuracies_history": list(accuracies_history),
+        "train_losses_history": list(train_losses_history),
+        "train_accuracies_history": list(train_accuracies_history),
         "traj_coords_2d": np.array([[0.0, 0.0]]),
         "x_range": x_range,
         "y_range": y_range,
-        "loss_grid": current_loss_grid,
+        "loss_grid": current_loss_grid_test,
+        "loss_grid_train": current_loss_grid_train,
         "status": "training",
     }
 
     # Training loop across epochs
     for epoch in range(1, epochs + 1):
         model.train()
-        total_train_loss = 0.0
         for bx, by in loader:
             optimizer.zero_grad()
             pred = model(bx)
             loss = criterion(pred, by)
             loss.backward()
             optimizer.step()
-            total_train_loss += loss.item() * bx.size(0)
 
-        train_loss = total_train_loss / len(X_train)
-
-        # Eval
+        # Eval on both splits (exact, consistent with the surface grids)
         model.eval()
         with torch.no_grad():
-            out = model(X_test)
-            test_loss = criterion(out, y_test).item()
-            test_acc = (out.argmax(dim=-1) == y_test).float().mean().item()
+            out_train = model(X_train)
+            train_loss = criterion(out_train, y_train).item()
+            train_acc = (out_train.argmax(dim=-1) == y_train).float().mean().item()
+            out_test = model(X_test)
+            test_loss = criterion(out_test, y_test).item()
+            test_acc = (out_test.argmax(dim=-1) == y_test).float().mean().item()
 
         current_w = get_flattened_weights(model).cpu().numpy()
         raw_weights_history.append(current_w)
+        epochs_history.append(epoch)
         losses_history.append(test_loss)
         accuracies_history.append(test_acc)
-        epochs_history.append(epoch)
+        train_losses_history.append(train_loss)
+        train_accuracies_history.append(train_acc)
 
         # Project onto a FIXED 2D basis (random orthogonal pair chosen once at
         # start). The loss surface therefore keeps a STABLE pose across every
@@ -199,7 +245,10 @@ def train_with_live_stream(
                 grid_resolution,
             )
 
-            current_loss_grid = compute_live_grid_surface(
+            current_loss_grid_test = compute_live_grid_surface(
+                model, w0, v1, v2, X_test, y_test, x_range, y_range, criterion
+            )
+            current_loss_grid_train = compute_live_grid_surface(
                 model, w0, v1, v2, X_train, y_train, x_range, y_range, criterion
             )
 
@@ -210,12 +259,16 @@ def train_with_live_stream(
             "train_loss": train_loss,
             "test_loss": test_loss,
             "test_acc": test_acc,
+            "train_acc": train_acc,
             "epochs_history": list(epochs_history),
             "losses_history": list(losses_history),
             "accuracies_history": list(accuracies_history),
+            "train_losses_history": list(train_losses_history),
+            "train_accuracies_history": list(train_accuracies_history),
             "traj_coords_2d": traj_2d,
             "x_range": x_range,
             "y_range": y_range,
-            "loss_grid": current_loss_grid,
+            "loss_grid": current_loss_grid_test,
+            "loss_grid_train": current_loss_grid_train,
             "status": "training" if epoch < epochs else "completed",
         }
